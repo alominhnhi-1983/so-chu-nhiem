@@ -295,6 +295,8 @@ const byName = (a, b) => firstName(a.name).localeCompare(firstName(b.name), 'vi'
 
 /* ---------- 2. DỮ LIỆU & LƯU TRỮ ---------- */
 const DB_KEY = 'so_chu_nhiem_9_v1';
+/* Đang chạy trong Google Apps Script (bản dùng chung Google Sheets)? */
+const CLOUD = !!(window.google && google.script && google.script.run);
 /* Danh sách môn lớp 9 theo CT GDPT 2018. tx = số ĐĐGtx mỗi học kì (TT22: ≤35 tiết/năm: 2; 35–70: 3; >70: 4).
    Thầy cô sửa được trong Cài đặt nếu trường quy định khác. */
 const DEFAULT_SUBJECTS = [
@@ -363,6 +365,7 @@ function defaultState() {
 }
 let S;
 function load() {
+  if (CLOUD) return null; // bản Google Sheets không đọc dữ liệu cũ trên máy
   try { const raw = localStorage.getItem(DB_KEY); if (raw) return migrate(JSON.parse(raw)); } catch (e) { console.error(e); }
   return null;
 }
@@ -381,11 +384,146 @@ let saveTimer;
 function save() {
   clearTimeout(saveTimer);
   $('#saveState').textContent = 'Đang lưu…';
+  if (CLOUD) { cloudSchedule(); return; } // bản Google Sheets: không lưu trên máy (máy dùng chung ở trường an toàn hơn)
   saveTimer = setTimeout(() => {
     try { localStorage.setItem(DB_KEY, JSON.stringify(S)); $('#saveState').textContent = '✓ Đã lưu'; }
     catch (e) { $('#saveState').textContent = '⚠ Lỗi lưu'; alert('Không lưu được: bộ nhớ trình duyệt đã đầy (thường do nhiều ảnh). Hãy sao lưu JSON rồi xóa bớt ảnh.'); }
   }, 300);
 }
+/* ---------- 2b. ĐỒNG BỘ GOOGLE SHEETS ----------
+   Chỉ chạy khi app được mở từ link Google Apps Script (có google.script.run).
+   Mở bằng file HTML hoặc GitHub Pages thì vẫn lưu trên máy như cũ.
+   Cách làm: chia dữ liệu S thành nhiều "phần" (học sinh, nề nếp, điểm từng môn, điểm danh từng ngày...),
+   chỉ gửi phần nào vừa đổi. Hai người sửa cùng lúc thì app tự gộp, không mất dữ liệu của ai. */
+const SPLIT2 = ['grades'];                              // tách 2 cấp: grades|hk1|<mã môn>
+const SPLIT1 = ['attendance', 'conduct', 'comments'];   // tách 1 cấp: attendance|2026-09-15
+const CS = {ready: false, base: {}, ver: {}, busy: false, again: false, timer: null, user: '', canEdit: true, err: false, roWarned: false};
+/* S -> {khóa phần: chuỗi JSON} */
+function toUnits(st) {
+  const u = {};
+  for (const k in st) {
+    const v = st[k];
+    if (SPLIT2.includes(k) && v && typeof v === 'object') { for (const a in v) for (const b in (v[a] || {})) u[k + '|' + a + '|' + b] = JSON.stringify(v[a][b]); }
+    else if (SPLIT1.includes(k) && v && typeof v === 'object') { for (const a in v) u[k + '|' + a] = JSON.stringify(v[a]); }
+    else u[k] = JSON.stringify(v);
+  }
+  return u;
+}
+/* Gán/xóa một phần vào đúng chỗ trong S */
+function setUnit(st, key, val) {
+  const p = key.split('|'); let o = st;
+  for (let i = 0; i < p.length - 1; i++) o = o[p[i]] = (o[p[i]] && typeof o[p[i]] === 'object') ? o[p[i]] : {};
+  if (val === undefined) delete o[p[p.length - 1]]; else o[p[p.length - 1]] = val;
+}
+const pj = s => s ? JSON.parse(s) : undefined;
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/* Gộp 3 chiều: b = bản chung lần trước, l = bản trên máy này, s = bản mới trên Sheets */
+function merge3(b, l, s) {
+  if (same(l, b)) return s; if (same(s, b) || same(l, s)) return l;
+  const isObj = x => x && typeof x === 'object' && !Array.isArray(x);
+  const idArr = x => Array.isArray(x) && x.every(i => i && typeof i === 'object' && 'id' in i);
+  if (idArr(l) && idArr(s) && (b === undefined || idArr(b))) {     // danh sách có mã (học sinh, nề nếp, liên lạc...)
+    const B = new Map((b || []).map(i => [i.id, i])), L = new Map(l.map(i => [i.id, i])), SV = new Map(s.map(i => [i.id, i]));
+    const out = [];
+    s.forEach(si => { const bi = B.get(si.id), li = L.get(si.id);
+      if (li === undefined) { if (bi !== undefined && same(bi, si)) return; out.push(si); return; } // máy này đã xóa
+      out.push(merge3(bi, li, si)); });
+    l.forEach(li => { if (!SV.has(li.id) && (!B.has(li.id) || !same(B.get(li.id), li))) out.push(li); }); // mục mới của máy này
+    return out;
+  }
+  if (isObj(l) && isObj(s)) {
+    const o = {}, bb = isObj(b) ? b : {};
+    new Set([...Object.keys(l), ...Object.keys(s)]).forEach(k => { const v = merge3(bb[k], l[k], s[k]); if (v !== undefined) o[k] = v; });
+    return o;
+  }
+  return l; // hai người sửa đúng một ô: giữ bản của người đang thao tác
+}
+/* Nhận các phần mới từ Sheets ({khóa:{v,json}}), gộp vào S */
+function mergeIn(remote) {
+  const lu = toUnits(S);
+  for (const k in remote) {
+    const r = remote[k];
+    if (r.v <= (CS.ver[k] || 0)) continue; // bản cũ hơn bản đang có: bỏ qua
+    setUnit(S, k, merge3(pj(CS.base[k]), pj(lu[k]), pj(r.json)));
+    CS.base[k] = r.json; CS.ver[k] = r.v;
+  }
+  S = migrate(S);
+}
+/* Các phần khác với lần đồng bộ trước */
+function cloudDiff() {
+  const u = toUnits(S), ch = [];
+  for (const k in u) if (u[k] !== CS.base[k]) ch.push({k, base: CS.ver[k] || 0, json: u[k]});
+  for (const k in CS.base) if (CS.base[k] && !(k in u)) ch.push({k, base: CS.ver[k] || 0, json: ''}); // phần đã xóa
+  return ch;
+}
+function setSync(st) {
+  const t = {ok: '☁ Đã lưu lên Google Sheets', saving: '☁ Đang lưu…', err: '⚠ Chưa lưu được – đang thử lại', ro: '👁 Chỉ xem (không lưu)'}[st];
+  const el = $('#saveState'); if (el) { el.textContent = t; el.style.color = st === 'err' ? '#dc2626' : st === 'ro' ? '#b45309' : ''; }
+}
+function cloudSchedule() { if (!CS.ready) return; if (!CS.canEdit) { setSync('ro'); if (!CS.roWarned) { CS.roWarned = true; toast('Tài khoản này chỉ có quyền xem – thay đổi sẽ không được lưu'); } return; } setSync('saving'); clearTimeout(CS.timer); CS.timer = setTimeout(cloudPush, 1200); }
+function cloudPush() {
+  if (!CS.canEdit) return;
+  if (CS.busy) { CS.again = true; return; }
+  clearTimeout(CS.timer);
+  const ch = cloudDiff(); if (!ch.length) { setSync('ok'); return; }
+  CS.busy = true; setSync('saving');
+  google.script.run.withSuccessHandler(r => {
+    CS.busy = false; CS.err = false;
+    ch.forEach(c => { if (r.saved[c.k] !== undefined) { CS.base[c.k] = c.json; CS.ver[c.k] = r.saved[c.k]; } });
+    if (Object.keys(r.conflicts || {}).length) { mergeIn(r.conflicts); CS.again = true; safeRender(); toast('Có người vừa sửa cùng lúc – app đã gộp dữ liệu'); }
+    if (CS.again) { CS.again = false; cloudPush(); } else setSync('ok');
+  }).withFailureHandler(e => { CS.busy = false; cloudErr(e); if (CS.canEdit) CS.timer = setTimeout(cloudPush, 15000); }).luuPhan(ch);
+}
+function cloudErr(e) {
+  const m = String((e && e.message) || e);
+  if (/KHONG_QUYEN/.test(m)) { CS.canEdit = false; setSync('ro'); alert(m.replace(/^.*KHONG_QUYEN:\s*/, '')); return; }
+  setSync('err'); if (!CS.err) { CS.err = true; toast('Mất kết nối – dữ liệu vẫn giữ trên trang, app sẽ tự lưu lại'); }
+}
+/* Vẽ lại trang nếu thầy cô không đang gõ/không mở hộp thoại */
+function safeRender() {
+  const a = document.activeElement;
+  if ($('#modalBg').classList.contains('show') || (a && /INPUT|TEXTAREA|SELECT/.test(a.tagName))) { CS.needRender = true; return; }
+  CS.needRender = false; render();
+}
+/* 30 giây hỏi Sheets một lần: có ai vừa sửa không? */
+function cloudPoll() {
+  if (!CS.ready || CS.busy || document.hidden) return;
+  if (CS.needRender) safeRender();
+  google.script.run.withSuccessHandler(vs => {
+    const keys = Object.keys(vs).filter(k => vs[k].v > (CS.ver[k] || 0));
+    if (!keys.length) return;
+    const who = [...new Set(keys.map(k => vs[k].by).filter(x => x && x !== CS.user))];
+    google.script.run.withSuccessHandler(r => {
+      if (CS.busy) return; // đang lưu: lần hỏi sau sẽ lấy
+      mergeIn(r); safeRender(); cloudSchedule();
+      if (who.length) toast('Đã cập nhật thay đổi của ' + who.join(', '));
+    }).layPhan(keys);
+  }).withFailureHandler(() => {}).layPhienBan();
+}
+/* Khởi động bản Google Sheets */
+function cloudBoot() {
+  const ld = document.createElement('div'); ld.id = 'cloudLoad';
+  ld.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:#f4f8ff;z-index:500;font:700 17px Nunito,system-ui,sans-serif;color:#1e3a8a;text-align:center;padding:20px';
+  ld.innerHTML = '<div style="font-size:44px">📒</div><div>Đang tải dữ liệu từ Google Sheets…</div>';
+  document.body.appendChild(ld);
+  google.script.run.withSuccessHandler(r => {
+    CS.user = r.user; CS.canEdit = r.canEdit;
+    S = {};
+    for (const k in r.units) { CS.ver[k] = r.units[k].v; CS.base[k] = r.units[k].json; if (r.units[k].json) setUnit(S, k, JSON.parse(r.units[k].json)); }
+    S = (S.settings && S.students) ? migrate(S) : defaultState();
+    CS.ready = true; ld.remove();
+    $('.side-foot').innerHTML = '☁ Dữ liệu lưu chung trên Google Sheets.<br>Tài khoản: <b>' + esc(CS.user) + '</b>' + (CS.canEdit ? '' : '<br>(chỉ có quyền xem)');
+    startApp(); setSync(CS.canEdit ? 'ok' : 'ro');
+    if (!Object.keys(r.units).length) toast('Sheets đang trống: vào Cài đặt > Khôi phục từ file JSON để đưa dữ liệu cũ lên');
+    setInterval(cloudPoll, 30000);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cloudPush(); else cloudPoll(); });
+    window.addEventListener('beforeunload', e => { if (CS.busy || cloudDiff().length) { cloudPush(); e.preventDefault(); e.returnValue = ''; } });
+  }).withFailureHandler(e => {
+    const m = String((e && e.message) || e).replace(/^.*(KHONG_QUYEN|CHUA_CAI):\s*/, '');
+    ld.innerHTML = '<div style="font-size:44px">🔒</div><div>Không mở được dữ liệu</div><div style="font-weight:600;font-size:15px;max-width:520px;color:#475569">' + esc(m) + '</div><button class="btn pri" onclick="location.reload()">Thử lại</button>';
+  }).layTatCa();
+}
+
 const stu = id => S.students.find(s => s.id === id);
 const activeStudents = () => S.students.filter(s => !s.left).sort(byName);
 const scoreSubjects = () => S.settings.subjects.filter(s => s.type === 'diem');
@@ -644,7 +782,7 @@ function page_tongquan() {
   // Phân bố KQHT HK1
   const dist = [0, 0, 0, 0]; let nd = 0; ss.forEach(s => { const L = levelOf('hk1', s.id); if (L) { dist[L.lv]++; nd++; } });
   return `
-  ${needBk ? `<div class="note">⚠ ${lb ? 'Đã hơn 7 ngày chưa sao lưu (lần cuối ' + fmtD(lb) + ').' : 'Chưa sao lưu lần nào.'} Dữ liệu chỉ nằm trên trình duyệt này. <button class="btn sm" onclick="backupJSON()">💾 Sao lưu ngay</button></div>` : ''}
+  ${needBk ? `<div class="note">⚠ ${lb ? 'Đã hơn 7 ngày chưa sao lưu (lần cuối ' + fmtD(lb) + ').' : 'Chưa sao lưu lần nào.'} ${CLOUD ? 'Dữ liệu đã lưu trên Google Sheets, vẫn nên giữ thêm một bản JSON.' : 'Dữ liệu chỉ nằm trên trình duyệt này.'} <button class="btn sm" onclick="backupJSON()">💾 Sao lưu ngay</button></div>` : ''}
   ${quickTiles()}
   <div class="grid g4" style="margin-bottom:16px">
     <div class="stat"><div class="lbl">👧👦 Sĩ số</div><div class="val">${n}</div><div class="sub">${nam} nam · ${n - nam} nữ</div></div>
@@ -1339,7 +1477,7 @@ function getRec(pid, sid, create) {
 const phoneDigits = p => String(p || '').replace(/[^\d+]/g, '');
 function sendButtons(sid, textExpr) {
   const s = stu(sid); const ph = phoneDigits(s && s.p1phone);
-  return `<button class="btn" onclick="copyText(${textExpr})">📋 Sao chép</button>${ph ? `<button class="btn" onclick="copyText(${textExpr});window.open('https://zalo.me/${ph}','_blank')" title="Sao chép rồi mở Zalo của PH">💬 Mở Zalo</button><button class="btn" onclick="location.href='sms:${ph}?body='+encodeURIComponent(${textExpr})">✉️ SMS</button>` : '<span class="small mut">(chưa có SĐT phụ huynh)</span>'}`;
+  return `<button class="btn" onclick="copyText(${textExpr})">📋 Sao chép</button>${ph ? `<button class="btn" onclick="copyText(${textExpr});window.open('https://zalo.me/${ph}','_blank')" title="Sao chép rồi mở Zalo của PH">💬 Mở Zalo</button><button class="btn" onclick="openUrl('sms:${ph}?body='+encodeURIComponent(${textExpr}))">✉️ SMS</button>` : '<span class="small mut">(chưa có SĐT phụ huynh)</span>'}`;
 }
 function logContact(sid, text, follow) { S.contacts.push({id: uid(), date: today(), sid, method: 'Zalo', content: text.length > 400 ? text.slice(0, 400) + '…' : text, result: '', follow: !!follow}); save(); toast('Đã ghi vào sổ liên lạc'); }
 
@@ -1723,15 +1861,20 @@ function exportAll() {
 }
 
 /* ---------- CÀI LÊN MÀN HÌNH CHÍNH (chỉ khi chạy trên web https, VD GitHub Pages) ---------- */
-if (location.protocol === 'https:' || location.hostname === 'localhost') {
+if (!CLOUD && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   const m = document.createElement('link'); m.rel = 'manifest'; m.href = 'manifest.webmanifest'; document.head.appendChild(m);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 /* ---------- KHỞI ĐỘNG ---------- */
-S = load() || defaultState();
-buildNav();
-const h0 = (location.hash || '').slice(1);
-go(PAGES.some(p => p[0] === h0) ? h0 : 'tongquan');
+/* Mở liên kết ngoài (SMS): trong Google Apps Script phải mở ở cửa sổ chính */
+function openUrl(u) { if (CLOUD) window.open(u, '_top'); else location.href = u; }
+function startApp() {
+  buildNav();
+  const h0 = (location.hash || '').slice(1);
+  go(PAGES.some(p => p[0] === h0) ? h0 : 'tongquan');
+}
+if (CLOUD) { S = defaultState(); cloudBoot(); }
+else { S = load() || defaultState(); startApp(); }
 $('#modalBg').addEventListener('click', e => { if (e.target.id === 'modalBg') closeModal(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 </script>
